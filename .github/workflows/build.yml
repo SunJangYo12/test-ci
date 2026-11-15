@@ -1,8 +1,8 @@
 name: Listener shell
 
 on:
-  push:
-    branches: [ci-mikrotik]
+#  push:
+#    branches: [ci-mikrotik]
   workflow_dispatch:
 
 #gh workflow run build.yml --ref ci-mikrotik
@@ -169,7 +169,7 @@ jobs:
       - name: Run nc listener
         run: |
           mkdir -p out
-          docker run --rm --network host -v "$PWD:/work" -w /work ubuntu:22.04 bash -euxc '
+          docker run --rm --network host --device /dev/kvm -v "$PWD:/work" -w /work ubuntu:22.04 bash -euxc '
             apt-get update
             DEBIAN_FRONTEND=noninteractive apt install qemu-system-x86 qemu-utils busybox-static netcat-openbsd -y
 
