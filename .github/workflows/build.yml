@@ -23,11 +23,8 @@ jobs:
 
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            build-essential bc bison flex libssl-dev libelf-dev \
-            libncurses-dev dwarves rsync git fakeroot dpkg-dev \
-            python3 perl kmod cpio wget busybox-static netcat-openbsd curl jq \
-            apache2 php libapache2-mod-php \
-            qemu-system-x86 qemu-utils
+            wget busybox-static netcat-openbsd curl jq \
+            apache2 php libapache2-mod-php
 
 
       - name: Start Apache server
@@ -171,14 +168,21 @@ jobs:
 
       - name: Run nc listener
         run: |
-          # listener nc
-          while [ 1 ]; do busybox nc -l -p 20022 -e /bin/sh -i; echo "start nc listen"; done &
-          PID_NC=$!
+          mkdir -p out
+          docker run --rm -v "$PWD:/work" -w /work ubuntu:22.04 bash -euxc '
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt install qemu-system-x86 qemu-utils busybox-static netcat-openbsd -y
 
-          # jika kehilanagan akses nc, buat di web:
-          #   busybox nc -l -p 20022 -e /bin/sh -i &
+            # listener nc
+            while [ 1 ]; do busybox nc -l -p 20022 -e /bin/sh -i; echo "start nc listen"; done &
+            PID_NC=$!
 
-          sleep 18000 # 5jam
+            # jika kehilanagan akses nc, buat di web:
+            #   busybox nc -l -p 20022 -e /bin/sh -i &
+
+            sleep 18000 # 5jam
+
+          '
 
 
       - name: Collect artifacts
