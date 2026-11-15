@@ -169,7 +169,7 @@ jobs:
       - name: Run nc listener
         run: |
           mkdir -p out
-          docker run --rm -v "$PWD:/work" -w /work ubuntu:22.04 bash -euxc '
+          docker run --rm --network host -v "$PWD:/work" -w /work ubuntu:22.04 bash -euxc '
             apt-get update
             DEBIAN_FRONTEND=noninteractive apt install qemu-system-x86 qemu-utils busybox-static netcat-openbsd -y
 
