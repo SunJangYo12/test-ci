@@ -2,7 +2,7 @@
 target="$@"
 
 qemu-system-x86_64 \
-    -enable-kvm -cpu host -smp 4 -m 15G \
+    -enable-kvm -cpu host -m 1G \
     -hda $target \
     -monitor telnet:127.0.0.1:4544,server,nowait \
     -nographic \
