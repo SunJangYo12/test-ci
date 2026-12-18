@@ -1,15 +1,17 @@
-name: Build Linux container
+name: Build Linux toy target (custom syscall)
 
 on:
   push:
-    branches: [compile-cont-kernel5.1.0-rc7]
+    branches: [compile-cont-kernel-syscall]
   pull_request:
-    branches: [compile-cont-kernel5.1.0-rc7]
-
+    branches: [compile-cont-kernel-syscall]
+  workflow_dispatch:
 
 permissions:
   contents: write   # wajib untuk membuat release
 
+env:
+  KERNEL_VERSION: "6.0.1"
 
 jobs:
   build:
@@ -18,84 +20,166 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build kernel di ubuntu:20.04
+      - name: Tulis skrip build
         run: |
-          mkdir -p out
-          docker run --rm -v "$PWD:/work" -w /work ubuntu:20.04 bash -euxc '
-            apt-get update
+          mkdir -p ci out
+          cat > ci/harness.c <<'HARNESS'
+          #define _GNU_SOURCE
+          #include <unistd.h>
+          #include <string.h>
+          #include <stdio.h>
+          #include <sys/syscall.h>
 
-            DEBIAN_FRONTEND=noninteractive apt-get install -y gcc g++ build-essential bc bison flex libssl-dev libelf-dev libncurses5-dev xz-utils dwarves rsync git fakeroot dpkg-dev python3 perl kmod cpio wget busybox-static netcat-openbsd curl jq
+          #define SYS_fuzzme 451
 
-            # ... langkah build kernel kamu di sini ...
+          int main(void)
+          {
+              char buf[1024];
+              memset(buf, 'A', 8);
 
-            curl -L -o linux.tar.gz https://github.com/torvalds/linux/archive/459e3a21535ae3c7a9a123650e54f5c882b8fcbf.tar.gz
-            mkdir linux
-            tar xzf linux.tar.gz -C linux --strip-components=1
+              asm volatile("xchg %dx, %dx");   /* titik snapshot (Bochs) */
+              long r = syscall(SYS_fuzzme, buf, 8);
+              asm volatile("xchg %bx, %bx");   /* titik restore (Bochs) */
 
-            cd linux
-            curl -L -o .config "https://syzkaller.appspot.com/text?tag=KernelConfig&x=ef1b87b455c397cf"
-            cp .config .config.syzbot
+              printf("ret=%ld\n", r);
+              return 0;
+          }
+          HARNESS
 
+          cat > ci/build.sh <<'SCRIPT'
+          #!/bin/bash
+          set -euxo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          cd /work
 
-            scripts/config --enable CONFIG_KCOV
-            scripts/config --set-str CONFIG_LOCALVERSION "-kcov"
+          apt-get update
+          apt-get install -y build-essential bc bison flex libssl-dev libelf-dev \
+              libncurses-dev xz-utils dwarves rsync cpio wget curl busybox-static \
+              grub-pc-bin grub-common xorriso mtools
 
-            # NIC built-in supaya ada eth0 tanpa modul/initramfs khusus
-            scripts/config --enable CONFIG_NETDEVICES
-            scripts/config --enable CONFIG_ETHERNET
-            scripts/config --enable CONFIG_NET_VENDOR_INTEL
-            scripts/config --enable CONFIG_E1000
-            scripts/config --enable CONFIG_E1000E
-            scripts/config --enable CONFIG_VIRTIO_MENU
-            scripts/config --enable CONFIG_VIRTIO_PCI
-            scripts/config --enable CONFIG_VIRTIO_NET
+          # ---------- 1. Source kernel ----------
+          wget -q "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VERSION}.tar.xz"
+          mkdir -p linux
+          tar xf "linux-${KERNEL_VERSION}.tar.xz" -C linux --strip-components=1
 
-            # KASAN inti
-            scripts/config --enable CONFIG_KASAN
-            scripts/config --enable CONFIG_KASAN_INLINE        # lebih cepat dari OUTLINE, tapi build lebih besar
+          # ---------- 2. Tambah syscall fuzzme (nomor 451) ----------
+          cd linux
 
-            # Dependensi / pendukung
-            scripts/config --enable CONFIG_SLUB
-            scripts/config --enable CONFIG_SLUB_DEBUG
-            scripts/config --enable CONFIG_DEBUG_KERNEL
-            scripts/config --enable CONFIG_DEBUG_INFO
-            scripts/config --enable CONFIG_DEBUG_INFO_DWARF4   # atau DWARF5, sesuai toolchain
-            scripts/config --enable CONFIG_DEBUG_FS
+          cat >> kernel/sys.c <<'EOS'
 
-            # Rekomendasi syzkaller (opsional tapi disarankan)
-            scripts/config --enable CONFIG_PANIC_ON_OOPS
-            scripts/config --set-val CONFIG_PANIC_TIMEOUT 1
-            scripts/config --enable CONFIG_BUG_ON_DATA_CORRUPTION
-            scripts/config --enable CONFIG_DEBUG_LIST
-            scripts/config --enable CONFIG_FAULT_INJECTION
-            scripts/config --enable CONFIG_FAILSLAB
-            scripts/config --enable CONFIG_FAIL_PAGE_ALLOC
-            scripts/config --enable CONFIG_FAULT_INJECTION_DEBUG_FS
-            scripts/config --disable CONFIG_RANDOMIZE_BASE     # KASLR, agar alamat konsisten di syzkaller
+          static void __crash(void)
+          {
+              asm volatile("xchg %sp, %sp");   /* penanda crash untuk Bochs */
+              *(volatile int *)0 = 0;          /* NULL deref -> kernel crash */
+          }
 
-            make CC="gcc-9 -fcf-protection=none" HOSTCC=gcc-9 olddefconfig
-            make CC="gcc-9 -fcf-protection=none" HOSTCC=gcc-9
+          SYSCALL_DEFINE2(fuzzme, const char __user *, ubuf, size_t, len)
+          {
+              char kbuf[1024];
 
-            cp arch/x86/boot/bzImage ../out/
-            cp vmlinux ../out/
-            cp .config ../out/
-          '
+              if (len > sizeof(kbuf))
+                  return -EINVAL;
+              if (copy_from_user(kbuf, ubuf, len))
+                  return -EFAULT;
+              if (len >= 6 && !memcmp(kbuf, "fuzzme", 6))
+                  __crash();
+              return 0;
+          }
+          EOS
 
-      - name: Kompres vmlinux (hemat ukuran)
+          # tabel syscall x86_64: sisipkan setelah entri 450
+          awk '{print} /^450[ \t]/{printf "451\tcommon\tfuzzme\t\tsys_fuzzme\n"}' \
+              arch/x86/entry/syscalls/syscall_64.tbl > /tmp/tbl
+          cp /tmp/tbl arch/x86/entry/syscalls/syscall_64.tbl
+
+          # prototipe: sebelum #endif terakhir
+          tail -n1 include/linux/syscalls.h | grep -q '^#endif'
+          sed -i '$i asmlinkage long sys_fuzzme(const char __user *ubuf, size_t len);' \
+              include/linux/syscalls.h
+
+          # pastikan patch masuk
+          grep -n fuzzme arch/x86/entry/syscalls/syscall_64.tbl
+          grep -n fuzzme include/linux/syscalls.h kernel/sys.c
+
+          # ---------- 3. Konfigurasi ----------
+          make defconfig
+          scripts/config -e BLK_DEV_INITRD -e DEVTMPFS -e DEVTMPFS_MOUNT \
+                         -e SERIAL_8250 -e SERIAL_8250_CONSOLE \
+                         -e BINFMT_ELF -e BINFMT_SCRIPT -e TMPFS -e PROC_FS -e SYSFS
+          scripts/config -d DEBUG_INFO_BTF -d MODULE_SIG -d RANDOMIZE_BASE
+          make olddefconfig
+
+          # ---------- 4. Build ----------
+          make -j"$(nproc)" bzImage
+          cd /work
+
+          # ---------- 5. Harness (statis) ----------
+          gcc -static -O0 ci/harness.c -o harness
+
+          # ---------- 6. Rootfs BusyBox + initramfs ----------
+          rm -rf rootfs && mkdir -p rootfs/{bin,sbin,proc,sys,dev,tmp,usr/bin}
+          cp /bin/busybox rootfs/bin/busybox
+          chroot rootfs /bin/busybox --install -s /bin
+          cp harness rootfs/usr/bin/harness
+
+          cat > rootfs/init <<'EOI'
+          #!/bin/sh
+          mount -t proc none /proc
+          mount -t sysfs none /sys
+          mount -t devtmpfs none /dev
+          exec /bin/sh
+          EOI
+          chmod +x rootfs/init
+
+          mkdir -p iso_files/boot/grub
+          (cd rootfs && find . | cpio -o -H newc --owner root:root | gzip -9) \
+              > iso_files/boot/initramfs.cpio.gz
+          cp linux/arch/x86/boot/bzImage iso_files/boot/bzImage
+
+          # ---------- 7. ISO ----------
+          cat > iso_files/boot/grub/grub.cfg <<'EOG'
+          set timeout=10
+          insmod gzio
+          insmod part_msdos
+          menuentry "Lucid Linux" {
+              linux /boot/bzImage console=ttyS0 rdinit=/init
+              initrd /boot/initramfs.cpio.gz
+          }
+          EOG
+          grub-mkrescue -o lucid_linux.iso iso_files/
+
+          # ---------- 8. Hasil ----------
+          cp linux/arch/x86/boot/bzImage out/bzImage
+          cp iso_files/boot/initramfs.cpio.gz out/initramfs.cpio.gz
+          cp lucid_linux.iso out/lucid_linux.iso
+          cp linux/.config out/config
+          cp harness out/harness
+          SCRIPT
+          chmod +x ci/build.sh
+
+      - name: Build di ubuntu:22.04
         run: |
-          sudo chown -R $USER out
-          sudo xz -T0 -9 out/vmlinux
+          docker run --rm -e KERNEL_VERSION="$KERNEL_VERSION" \
+            -v "$PWD:/work" -w /work ubuntu:22.04 bash /work/ci/build.sh
+
+      - name: Perbaiki kepemilikan file
+        run: sudo chown -R "$USER" out
+
+      - name: Simpan sebagai artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: toy-target
+          path: out/
 
       - name: Buat release
+        if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v5.1.0-rc7
-          name: v5.1.0-rc7
+          tag_name: toy-target-syscall
+          name: toy-target-syscall
           files: |
             out/bzImage
-            out/vmlinux.xz
-            out/.config
-
-
-
-
+            out/initramfs.cpio.gz
+            out/lucid_linux.iso
+            out/config
+            out/harness
