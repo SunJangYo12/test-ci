@@ -24,24 +24,44 @@ jobs:
         run: |
           mkdir -p ci out
           cat > ci/harness.c <<'HARNESS'
-          #define _GNU_SOURCE
-          #include <unistd.h>
-          #include <string.h>
           #include <stdio.h>
           #include <sys/syscall.h>
+          #include <string.h>
 
-          #define SYS_fuzzme 451
+          #define __NR_fuzzme 451
+          #define LUCID_SIGNATURE { 0x13, 0x37, 0x13, 0x37, 0x13, 0x37, 0x13, 0x37, \
+                                    0x13, 0x38, 0x13, 0x38, 0x13, 0x38, 0x13, 0x38 }
+          #define MAX_INPUT_SIZE 1024UL
 
-          int main(void)
+          struct fuzz_input {
+              unsigned char signature[16];
+              size_t input_len;
+              char input[MAX_INPUT_SIZE];
+          };
+
+          int main(int argc, char *argv[])
           {
-              char buf[1024];
-              memset(buf, 'A', 8);
+              struct fuzz_input fi = {
+                  .signature = LUCID_SIGNATURE,
+                  .input_len = 8,
+              };
+              memset(&fi.input[0], 'A', 8);
 
-              asm volatile("xchg %dx, %dx");   /* titik snapshot (Bochs) */
-              long r = syscall(SYS_fuzzme, buf, 8);
-              asm volatile("xchg %bx, %bx");   /* titik restore (Bochs) */
+              // Create snapshot
+              asm volatile("xchgw %dx, %dx");
 
-              printf("ret=%ld\n", r);
+              // Call syscall we're fuzzing
+              long ret = syscall(__NR_fuzzme, fi.input, *(size_t *)&fi.input_len);
+
+              // Restore snapshot
+              asm volatile("xchgw %bx, %bx");
+
+              if (ret != 0) {
+                  perror("Syscall failed");
+              } else {
+                  printf("Syscall success\n");
+              }
+
               return 0;
           }
           HARNESS
@@ -62,28 +82,51 @@ jobs:
           mkdir -p linux
           tar xf "linux-${KERNEL_VERSION}.tar.xz" -C linux --strip-components=1
 
+
           # ---------- 2. Tambah syscall fuzzme (nomor 451) ----------
           cd linux
-
           cat >> kernel/sys.c <<'EOS'
 
-          static void __crash(void)
+          // Crash the kernel
+          void __crash(void)
           {
-              asm volatile("xchg %sp, %sp");   /* penanda crash untuk Bochs */
-              *(volatile int *)0 = 0;          /* NULL deref -> kernel crash */
+              asm volatile("xchgw %sp, %sp");
+              *(int *)0 = 0;
+          }
+          // Check to see if the input matches our criteria
+          void inspect_input(char *input, size_t data_len) {
+              // Make sure we have enough data
+              if (data_len < 6)
+                return;
+
+              if (input[0] == 'f')
+                if (input[1] == 'u')
+                  if (input[2] == 'z')
+                    if (input[3] == 'z')
+                      if (input[4] == 'm')
+                        if (input[5] == 'e')
+                          __crash();
+              return;
           }
 
-          SYSCALL_DEFINE2(fuzzme, const char __user *, ubuf, size_t, len)
+          SYSCALL_DEFINE2(fuzzme, void __user *, data, size_t, data_len)
           {
-              char kbuf[1024];
+            char kernel_copy[1024] = { 0 };
+            printk("Inside fuzzme syscall\n");
 
-              if (len > sizeof(kbuf))
-                  return -EINVAL;
-              if (copy_from_user(kbuf, ubuf, len))
-                  return -EFAULT;
-              if (len >= 6 && !memcmp(kbuf, "fuzzme", 6))
-                  __crash();
-              return 0;
+            // Make sure we don't overflow stack buffer
+            if (data_len > 1024)
+                data_len = 1024;
+
+            // Copy the user data over
+            if (copy_from_user(kernel_copy, data, data_len))
+            {
+                return -EFAULT;
+            }
+
+            // Inspect contents to try and crash
+            inspect_input(kernel_copy, data_len);
+            return 0;
           }
           EOS
 
@@ -94,8 +137,9 @@ jobs:
 
           # prototipe: sebelum #endif terakhir
           tail -n1 include/linux/syscalls.h | grep -q '^#endif'
-          sed -i '$i asmlinkage long sys_fuzzme(const char __user *ubuf, size_t len);' \
+          sed -i '$i asmlinkage long sys_fuzzme(void __user *data, size_t data_len);' \
               include/linux/syscalls.h
+
 
           # pastikan patch masuk
           grep -n fuzzme arch/x86/entry/syscalls/syscall_64.tbl
@@ -138,11 +182,12 @@ jobs:
 
           # ---------- 7. ISO ----------
           cat > iso_files/boot/grub/grub.cfg <<'EOG'
+          set default=0
           set timeout=10
-          insmod gzio
-          insmod part_msdos
-          menuentry "Lucid Linux" {
-              linux /boot/bzImage console=ttyS0 rdinit=/init
+          menuentry "Lucid Linux" --class os {
+              insmod gzio
+              insmod part_msdos
+              linux /boot/bzImage
               initrd /boot/initramfs.cpio.gz
           }
           EOG
@@ -176,7 +221,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: toy-target-syscall
-          name: toy-target-syscall
+          name: toy-target-syscallv1
           files: |
             out/bzImage
             out/initramfs.cpio.gz
